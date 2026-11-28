@@ -1456,7 +1456,8 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
         print()
         print("  number = edit that port     [N] new port")
         print("  [t] trusted IPs (whitelist) [f] findings")
-        print("  [s] save firewall.yaml      [q] quit without save")
+        print("  [s] save only               [a] save and apply")
+        print("  [q] quit without save")
 
     def edit_port(key: tuple[int, str], info: PortInfo | None, rule: PortRule | None, name: str) -> None:
         port, proto = key
@@ -1576,14 +1577,17 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             clients=clients,
         )
 
+    baseline_rules = dict(original_rules)
+    baseline_trusted = list(cfg.trusted)
+
     def change_lines() -> list[str]:
         lines: list[str] = []
-        if tuple(trusted) != cfg.trusted:
-            before = ", ".join(e.ip for e in cfg.trusted) or "(none)"
+        if tuple(trusted) != tuple(baseline_trusted):
+            before = ", ".join(e.ip for e in baseline_trusted) or "(none)"
             after = ", ".join(e.ip for e in trusted) or "(none)"
             lines.append(f"  trusted  {before} → {after}")
-        for key in sorted(set(original_rules) | set(new_rules)):
-            before, after = original_rules.get(key), new_rules.get(key)
+        for key in sorted(set(baseline_rules) | set(new_rules)):
+            before, after = baseline_rules.get(key), new_rules.get(key)
             if before == after:
                 continue
             old = _describe(before.open, before.providers) if before else "CLOSED"
@@ -1591,7 +1595,7 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             lines.append(f"  {key[0]}/{key[1]}  {old} → {new}")
         return lines
 
-    def save() -> bool:
+    def save(*, for_apply: bool = False) -> bool:
         changes = change_lines()
         if not changes:
             print("No changes to write.")
@@ -1606,7 +1610,13 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_suffix(".yaml.bak"))
         CONFIG_PATH.write_text(render_config(updated))
         LOG.info("FW configure wrote file=%s changes=%d", CONFIG_PATH, len(changes))
-        print('Saved. Run "python3 firewall.py apply" to load it.')
+        baseline_rules.clear()
+        baseline_rules.update(new_rules)
+        baseline_trusted[:] = list(trusted)
+        if for_apply:
+            print("Saved.")
+        else:
+            print("Saved. Press [a] to apply, or run: python3 firewall.py apply")
         return True
 
     if not interactive:
@@ -1628,8 +1638,17 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
                 print("Quit.")
             return 0
         if low == "s":
-            if save():
+            save()
+            continue
+        if low == "a":
+            if change_lines():
+                if not save(for_apply=True):
+                    continue
+            else:
+                print("No file changes; applying the current firewall.yaml.")
+            if cmd_apply(load_config(CONFIG_PATH), runner, boot=False) == 0:
                 return 0
+            print("Apply was not kept. You are still in the menu.")
             continue
         if low == "t":
             trusted = _manage_trusted(trusted)
@@ -1652,7 +1671,7 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             key, info, rule, name, _permission, _status = rows[index - 1]
             edit_port(key, info, rule, name)
             continue
-        print("  type a row number, or N, t, f, s, q")
+        print("  type a row number, or N, t, f, s, a, q")
 
 
 # --- install ------------------------------------------------------------------------------------
