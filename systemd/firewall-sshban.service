@@ -1,0 +1,7 @@
+[Unit]
+Description=Firewall: ban IPs with repeated failed SSH logins
+After=firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /scripts/firewall/firewall.py ssh-ban

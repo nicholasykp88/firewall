@@ -1,0 +1,13 @@
+[Unit]
+Description=Firewall (nftables, /scripts/firewall/firewall.yaml)
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /scripts/firewall/firewall.py apply --boot
+ExecStop=/usr/bin/python3 /scripts/firewall/firewall.py disable
+
+[Install]
+WantedBy=multi-user.target

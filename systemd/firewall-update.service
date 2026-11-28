@@ -1,0 +1,9 @@
+[Unit]
+Description=Firewall: refresh provider IP lists, then write the daily report
+After=firewall.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /scripts/firewall/firewall.py update
+ExecStopPost=/usr/bin/python3 /scripts/firewall/firewall.py report
