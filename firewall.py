@@ -1677,8 +1677,49 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
 # --- install ------------------------------------------------------------------------------------
 
 
+def sshd_listen_port() -> int:
+    """Effective SSH listen port from `sshd -T` (sshd_config). Never guesses 22."""
+    result = host_run(["sshd", "-T"])
+    if result.returncode != 0:
+        raise ConfigError(
+            f"sshd -T failed (exit {result.returncode}): cannot learn the SSH port — "
+            "fix sshd / sshd_config, then run install again"
+        )
+    found = re.search(r"^port (\d+)$", result.stdout, re.M)
+    if not found:
+        raise ConfigError(
+            "sshd -T did not report `port N`: cannot learn the SSH port — fix sshd_config, then run install again"
+        )
+    return int(found.group(1))
+
+
+def ensure_ssh_public(cfg: Config, ssh_port: int) -> Config:
+    """Guarantee ssh_port is listed as public TCP (EVERYONE). Install must not lock SSH out."""
+    ports: list[PortRule] = []
+    seen = False
+    for rule in cfg.ports:
+        if rule.port == ssh_port and rule.proto == "tcp":
+            ports.append(
+                PortRule(
+                    port=ssh_port,
+                    proto="tcp",
+                    open="public",
+                    name=rule.name or "SSH",
+                    providers=(),
+                    clients=rule.clients,
+                )
+            )
+            seen = True
+        else:
+            ports.append(rule)
+    if not seen:
+        ports.insert(0, PortRule(port=ssh_port, proto="tcp", open="public", name="SSH"))
+    ordered = tuple(sorted(ports, key=lambda r: (r.port != ssh_port, r.proto, r.port)))
+    return Config(ssh_port, cfg.trusted, ordered, cfg.providers, cfg.limits, cfg.bans)
+
+
 def cmd_install(runner: Runner) -> int:
-    """First install or re-install: firewall.yaml (from the example if missing), configure, apply, systemd units.
+    """First install or re-install: SSH from sshd -T always public, optional configure, apply, units.
 
     Nothing is removed and no unit is installed unless the reader types `yes` at apply.
     """
@@ -1688,14 +1729,18 @@ def cmd_install(runner: Runner) -> int:
         others.append("iptables-legacy rules")
     print(f"Other firewalls here (removed only after you type yes at apply): {', '.join(others) or 'none'}")
 
+    try:
+        ssh_port = sshd_listen_port()
+    except ConfigError as error:
+        print(error)
+        LOG.info("FW install stopped reason=sshd port unknown")
+        return 1
+
     if CONFIG_PATH.exists():
         print(f"Keeping this server's {CONFIG_PATH}")
     else:
         example = load_config(EXAMPLE_PATH)
-        found = re.search(r"^port (\d+)$", host_run(["sshd", "-T"]).stdout, re.M)
-        ssh_port = int(found.group(1)) if found else 22
-        print(f"\nNew {CONFIG_PATH.name}: SSH port {ssh_port} (from sshd -T), open to everyone.")
-        print("Add office/VPN IPs with [t] in configure; set other ports from the table.")
+        print(f"\nNew {CONFIG_PATH.name}: SSH port {ssh_port} (from sshd -T), EVERYONE — no guessing 22.")
         cfg = Config(
             ssh_port=ssh_port,
             trusted=(),
@@ -1707,9 +1752,23 @@ def cmd_install(runner: Runner) -> int:
         CONFIG_PATH.write_text(render_config(cfg))
         LOG.info("FW install created file=%s ssh_port=%d trusted=0", CONFIG_PATH, ssh_port)
 
-    if cmd_configure(load_config(CONFIG_PATH), runner) != 0:
-        return 1
-    if cmd_apply(load_config(CONFIG_PATH), runner, boot=False) != 0:
+    if sys.stdin.isatty():
+        if _ask("Open configure menu now? [y/N] > ", "n").startswith("y"):
+            if cmd_configure(load_config(CONFIG_PATH), runner) != 0:
+                return 1
+    else:
+        print("(No terminal: skipping configure.)")
+
+    before = load_config(CONFIG_PATH)
+    cfg = ensure_ssh_public(before, ssh_port)
+    if cfg != before:
+        CONFIG_PATH.write_text(render_config(cfg))
+        LOG.info("FW install ensured ssh_port=%d public", ssh_port)
+        print(f"SSH port {ssh_port} set to EVERYONE (from sshd -T).")
+    else:
+        print(f"SSH port {ssh_port} (from sshd -T) is EVERYONE — will stay reachable.")
+
+    if cmd_apply(cfg, runner, boot=False) != 0:
         print("Not kept: no service installed. Run python3 firewall.py install again when ready.")
         LOG.info("FW install stopped reason=apply not kept")
         return 1
@@ -1731,7 +1790,7 @@ def cmd_install(runner: Runner) -> int:
         enabled = host_run(["systemctl", "is-enabled", name]).stdout.strip()
         active = host_run(["systemctl", "is-active", name]).stdout.strip()
         print(f"  {name:24} {enabled}, {active}")
-    LOG.info("FW install done units=%d", len(units))
+    LOG.info("FW install done units=%d ssh_port=%d", len(units), ssh_port)
     print("\nDone. CDN lists update daily at 04:00 from git; new versions: git pull --ff-only && python3 firewall.py apply")
     return 0
 
