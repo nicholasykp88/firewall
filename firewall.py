@@ -10,6 +10,8 @@ Commands:
              (the lists themselves are generated at release by cidr_update.py)
   ssh-ban    ban IPs with repeated failed SSH logins (run every minute by firewall-sshban.timer)
   report     drops and bans, from the ban sets and the kernel log
+  install    first install or re-install on this server: firewall.yaml, configure, apply, systemd units
+             (run by install.sh: curl -fsSL https://raw.githubusercontent.com/nicholasykp88/firewall/main/install.sh | bash)
 
 Design, rules and traps: .cursor/docs/ARCHITECTURE.md. Who calls what: .cursor/docs/FLOW.md.
 """
@@ -42,6 +44,8 @@ import yaml
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "firewall.yaml"
+EXAMPLE_PATH = BASE_DIR / "firewall.example.yaml"
+UNITS_DIR = Path("/etc/systemd/system")
 LISTS_DIR = BASE_DIR / "lists"
 STATE_DIR = BASE_DIR / "state"
 
@@ -67,7 +71,12 @@ API_PROVIDERS: dict[str, str] = {
 
 # Tables whose name or chains contain one of these belong to containers or VMs; deleting them breaks networking.
 CONTAINER_MARKERS = ("docker", "podman", "netavark", "cni", "kube", "libvirt")
-OTHER_FIREWALL_UNITS = ("firewalld", "ufw", "iptables", "ip6tables", "nftables", "fail2ban", "firewall")
+# CentOS: firewalld, iptables/ip6tables (iptables-services), csf/lfd (ConfigServer). Ubuntu: ufw,
+# netfilter-persistent (iptables-persistent). Both: nftables, fail2ban, shorewall, an older firewall.service.
+OTHER_FIREWALL_UNITS = (
+    "firewalld", "ufw", "iptables", "ip6tables", "nftables", "netfilter-persistent", "fail2ban", "csf", "lfd",
+    "shorewall", "firewall",
+)
 
 # One failed SSH connection ends with exactly one of these lines (measured: one per attempt, never doubled).
 SSH_FAIL_RE = re.compile(
@@ -841,7 +850,8 @@ def cmd_ssh_ban(cfg: Config, runner: Runner) -> int:
     STATE_DIR.mkdir(exist_ok=True)
     cursor = STATE_DIR / "sshd.cursor"
     history_path = STATE_DIR / "ssh-failures.json"
-    args = ["journalctl", "-u", "sshd", "-o", "short-unix", "--no-pager", "-q", f"--cursor-file={cursor}"]
+    # The OpenSSH unit is sshd.service on CentOS and ssh.service on Ubuntu.
+    args = ["journalctl", "-u", "sshd", "-u", "ssh", "-o", "short-unix", "--no-pager", "-q", f"--cursor-file={cursor}"]
     if not cursor.exists():
         args += ["--since", f"-{cfg.bans.ssh_within_minutes}min"]
     lines = host_run(args).stdout.splitlines()
@@ -1374,6 +1384,81 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
     return 0
 
 
+# --- install ------------------------------------------------------------------------------------
+
+
+def cmd_install(runner: Runner) -> int:
+    """First install or re-install: firewall.yaml (from the example if missing), configure, apply, systemd units.
+
+    Nothing is removed and no unit is installed unless the reader types `yes` at apply.
+    """
+    others = [unit.name for unit in other_firewall_units()]
+    others += [f"nft table {t.family} {t.name}" for t in foreign_tables(runner) if not t.container]
+    if legacy_iptables_rule_count():
+        others.append("iptables-legacy rules")
+    print(f"Other firewalls here (removed only after you type yes at apply): {', '.join(others) or 'none'}")
+
+    if CONFIG_PATH.exists():
+        print(f"Keeping this server's {CONFIG_PATH}")
+    else:
+        example = load_config(EXAMPLE_PATH)
+        found = re.search(r"^port (\d+)$", host_run(["sshd", "-T"]).stdout, re.M)
+        ssh_port = int(found.group(1)) if found else 22
+        print(f"\nNew {CONFIG_PATH.name}: SSH port {ssh_port} (from sshd -T), open to everyone; configure asks about the rest.")
+        print("OUR IPs (office, VPN) reach every port and are never banned. One per line, as `IP-or-CIDR name`;")
+        print("Enter on an empty line to finish.")
+        trusted: list[TrustedEntry] = []
+        while sys.stdin.isatty():
+            line = input("  trusted > ").strip()
+            if not line:
+                break
+            ip, _, name = line.partition(" ")
+            try:
+                _ipv4_network(ip, "trusted")
+            except ConfigError as error:
+                print(f"  {error}")
+                continue
+            trusted.append(TrustedEntry(ip=ip, name=name.strip()))
+        cfg = Config(
+            ssh_port=ssh_port,
+            trusted=tuple(trusted),
+            ports=(PortRule(port=ssh_port, proto="tcp", open="public", name="SSH"),),
+            providers=example.providers,
+            limits=example.limits,
+            bans=example.bans,
+        )
+        CONFIG_PATH.write_text(render_config(cfg))
+        LOG.info("FW install created file=%s ssh_port=%d trusted=%d", CONFIG_PATH, ssh_port, len(trusted))
+
+    if cmd_configure(load_config(CONFIG_PATH), runner) != 0:
+        return 1
+    if cmd_apply(load_config(CONFIG_PATH), runner, boot=False) != 0:
+        print("Not kept: no service installed. Run python3 firewall.py install again when ready.")
+        LOG.info("FW install stopped reason=apply not kept")
+        return 1
+    if runner.netns:
+        print("Test namespace: systemd units not installed.")
+        return 0
+
+    for unit in other_firewall_units():
+        if unit.active:
+            host_run(["systemctl", "stop", unit.name])
+    units = sorted(path.name for path in (BASE_DIR / "systemd").iterdir())
+    for name in units:
+        shutil.copy(BASE_DIR / "systemd" / name, UNITS_DIR / name)
+    host_run(["systemctl", "daemon-reload"])
+    host_run(["systemctl", "enable", "firewall.service"])
+    host_run(["systemctl", "enable", "--now", "firewall-sshban.timer", "firewall-update.timer"])
+    print("\nServices:")
+    for name in ("firewall.service", "firewall-sshban.timer", "firewall-update.timer"):
+        enabled = host_run(["systemctl", "is-enabled", name]).stdout.strip()
+        active = host_run(["systemctl", "is-active", name]).stdout.strip()
+        print(f"  {name:24} {enabled}, {active}")
+    LOG.info("FW install done units=%d", len(units))
+    print("\nDone. CDN lists update daily at 04:00 from git; new versions: git pull --ff-only && python3 firewall.py apply")
+    return 0
+
+
 # --- main ---------------------------------------------------------------------------------------
 
 
@@ -1390,6 +1475,7 @@ def main(argv: list[str]) -> int:
     commands.add_parser("ssh-ban", help="ban IPs with repeated failed SSH logins")
     report_parser = commands.add_parser("report", help="drops and bans")
     report_parser.add_argument("--hours", type=int, default=24)
+    commands.add_parser("install", help="first install or re-install: firewall.yaml, configure, apply, services")
     args = parser.parse_args(argv)
 
     if os.geteuid() != 0:
@@ -1401,6 +1487,8 @@ def main(argv: list[str]) -> int:
             return cmd_disable(runner)
         if args.command == "report":
             return cmd_report(runner, args.hours)
+        if args.command == "install":
+            return cmd_install(runner)
         cfg = load_config()
         if args.command == "configure":
             return cmd_configure(cfg, runner)

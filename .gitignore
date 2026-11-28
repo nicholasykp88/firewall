@@ -1,8 +1,10 @@
-# Only what a firewall server needs goes to git. Never: firewall.yaml (per server), config.yaml (keys),
-# cidr_update.py (release server only), docs, tests, state.
+# Only what a firewall server needs goes to git (public). Never: firewall.yaml (per server), config.yaml
+# (keys), cidr_update.py (release server only), docs, tests, state.
 /*
 !/.gitignore
 !/README.md
+!/install.sh
 !/firewall.py
+!/firewall.example.yaml
 !/systemd/
 !/lists/

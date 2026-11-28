@@ -1,0 +1,32 @@
+# firewall.yaml: what this host lets in. Written by `firewall.py configure`; edit by hand freely.
+# Layout and rules: .cursor/docs/ARCHITECTURE.md. Load it with: python3 firewall.py apply
+
+ssh_port: 22
+
+# Trusted addresses reach every port and are never banned.
+trusted:
+  []
+
+# open: public (anyone) | trusted (trusted only) | cdn (only the listed providers, plus trusted).
+# clients: extra addresses allowed on that one port. A port not listed here is closed.
+ports:
+  - {port: 22, proto: tcp, open: public, name: "SSH"}
+
+# Where cidr_update.py (release server only) gets each provider's IPs. source: url (public list) |
+# api (keys in config.yaml) | file (lists/<name>.txt written by hand, one CIDR per line).
+# Firewalls take lists/ from git with: python3 firewall.py update
+providers:
+  cloudflare: {source: url, urls: ["https://www.cloudflare.com/ips-v4"]}
+  akamai: {source: url, urls: ["https://techdocs.akamai.com/property-manager/pdfs/akamai_ipv4_CIDRs.txt"]}
+  alibaba_cdn: {source: api, domains: []}
+  alibaba_esa: {source: api, site_id: ""}
+  byteplus: {source: api, domains: []}
+  cdnetworks: {source: api}
+  wangsu: {source: file}
+
+# Per source IP on public ports; trusted and provider IPs are exempt. Over the limit is dropped, not banned.
+limits: {new_per_second: 50, burst: 100, open_per_ip: 200}
+
+ban:
+  scanner: {hours: 48}   # a NEW connection to a port not listed above
+  ssh: {failures: 3, within_minutes: 10, hours: 24}
