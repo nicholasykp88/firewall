@@ -17,9 +17,9 @@ What it does:
 2. clones this repository to `/scripts/firewall` (or updates it);
 3. lists the other firewalls it found — firewalld, ufw, iptables / netfilter-persistent, csf / lfd,
    fail2ban, shorewall, other nft tables (Docker / Podman / libvirt tables are kept);
-4. first time only: writes `firewall.yaml` with this server's SSH port and asks for your trusted IPs
-   (office, VPN — they reach every port and are never banned);
-5. `configure`: asks about every port that is open on this server;
+4. first time only: writes `firewall.yaml` with this server's SSH port open to everyone;
+5. `configure`: one port table — pick a number to edit, `[N]` new port, `[t]` trusted IPs (office/VPN
+   whitelist), `[s]` save;
 6. `apply`: loads the rules and waits 60 s for you to type `yes` — without it the old rules come back
    and nothing else happens;
 7. after `yes`: removes the other firewalls and turns on `firewall.service` (at boot),

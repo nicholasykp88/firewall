@@ -2,8 +2,7 @@
 """Configurable nftables firewall for one host.
 
 Commands:
-  configure  go through every listening port, say what it is, recommend public / trusted / cdn / block,
-             and write firewall.yaml after a yes
+  configure  menu: one port table (pick a number or N), trusted-IP whitelist, save firewall.yaml
   apply      load the ruleset built from firewall.yaml in one transaction; roll back after 60 s unless confirmed
   disable    remove this firewall's table
   update     take lists/ from git when the remote has a newer commit, then load it into the running sets
@@ -1122,33 +1121,170 @@ def _ask_providers(cfg: Config, lists: ProviderLists, port: int, suggested: tupl
     return tuple(chosen)
 
 
+def _wrap_cell(text: str, width: int) -> list[str]:
+    """Split text onto lines that fit `width`, breaking on spaces when possible — never a hard mid-word cut."""
+    width = max(width, 8)
+    text = " ".join(text.split())
+    if len(text) <= width:
+        return [text]
+    lines: list[str] = []
+    while text:
+        if len(text) <= width:
+            lines.append(text)
+            break
+        cut = text.rfind(" ", 0, width + 1)
+        if cut < width // 2:
+            cut = width
+        lines.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    return lines or [""]
+
+
+def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
+    """Column table sized to the terminal; long cells wrap onto the next line, nothing is truncated.
+
+    Description always wraps in full. Permission gets more of the flex width than Description (3:2).
+    """
+    if not rows:
+        print("(none)")
+        return
+    term = max(shutil.get_terminal_size((100, 24)).columns, 60)
+    gap = 2
+    col_count = len(headers)
+    fixed = [0] * col_count
+    for i, header in enumerate(headers):
+        if header in ("#", "Port", "Status"):
+            fixed[i] = max(len(header), max(len(row[i]) for row in rows))
+    remain = max(term - sum(fixed) - gap * (col_count - 1), 24)
+    flex = [i for i in range(col_count) if not fixed[i]]
+    widths = list(fixed)
+    if flex:
+        weights = []
+        for i in flex:
+            if headers[i] == "Permission":
+                weights.append(3)
+            elif headers[i] == "Description":
+                weights.append(2)
+            else:
+                weights.append(1)
+        total_weight = sum(weights)
+        for i, weight in zip(flex, weights):
+            floor = 20 if headers[i] == "Permission" else 12
+            widths[i] = max(floor, len(headers[i]), remain * weight // total_weight)
+        used = sum(widths) + gap * (col_count - 1)
+        if used > term:
+            overflow = used - term
+            for i in flex:
+                if headers[i] == "Description" and widths[i] > 12:
+                    take = min(overflow, widths[i] - 12)
+                    widths[i] -= take
+                    overflow -= take
+            if overflow:
+                for i in flex:
+                    if headers[i] == "Permission" and widths[i] > 16:
+                        take = min(overflow, widths[i] - 16)
+                        widths[i] -= take
+                        overflow -= take
+        elif used < term:
+            prefer = next((i for i in flex if headers[i] == "Permission"), flex[0])
+            widths[prefer] += term - used
+
+    sep = " " * gap
+
+    def emit(cells: list[list[str]]) -> None:
+        height = max(len(parts) for parts in cells)
+        for line_no in range(height):
+            parts = []
+            for i, cell_lines in enumerate(cells):
+                piece = cell_lines[line_no] if line_no < len(cell_lines) else ""
+                parts.append(f"{piece:<{widths[i]}}")
+            print(sep.join(parts).rstrip())
+
+    emit([_wrap_cell(h, widths[i]) for i, h in enumerate(headers)])
+    print(sep.join("-" * w for w in widths))
+    for row in rows:
+        emit([_wrap_cell(row[i], widths[i]) for i in range(col_count)])
+
+
 def _ask_choice(default: Choice, default_label: str, trusted_short: str, is_ssh: bool, listed: bool) -> Choice:
-    """The five-choice menu for one port; asks again until the answer is one of the choices."""
+    """Permission menu for one port; asks again until the answer is one of the choices."""
     choices: dict[str, Choice] = {"p": "public", "t": "trusted", "c": "cdn", "b": "block"}
-    print("    Who may connect to this port?")
-    print(f"      Enter = {default_label}")
-    print("      p = EVERYONE      anyone on the internet")
-    print(f"      t = OUR IPs ONLY  {trusted_short}")
-    print("      c = VIA CDN ONLY  only through a CDN (e.g. Cloudflare), plus our IPs")
-    print("      b = CLOSED        nobody from outside")
+    print("────────────────────────────────────────────────────────")
+    print("  Who may connect to this port?")
+    print(f"    [Enter]  {default_label}")
+    print("    [p]      EVERYONE        anyone on the internet")
+    print(f"    [t]      OUR IPs ONLY    {trusted_short}")
+    print("    [c]      VIA CDN ONLY    only through a CDN, plus our IPs")
+    print("    [b]      CLOSED          nobody from outside")
+    print("────────────────────────────────────────────────────────")
     while True:
-        letter = input("    > ").strip().lower()
+        letter = input("  > ").strip().lower()
         if not letter:
             return default
         if letter not in choices:
-            print("    please press Enter, or type p, t, c or b")
+            print("  please press Enter, or type p, t, c or b")
             continue
         choice = choices[letter]
         if is_ssh and choice in ("cdn", "block"):
-            print("    SSH must stay reachable, or apply would lock everyone out: choose p or t")
+            print("  SSH must stay reachable, or apply would lock everyone out: choose p or t")
             continue
         if is_ssh and choice == "trusted":
-            print("    warning: only OUR IPs can log in by SSH; apply refuses if your own session would be cut")
+            print("  warning: only OUR IPs can log in by SSH; apply refuses if your own session would be cut")
         if listed and choice == "block":
-            print("    warning: once CLOSED, anyone who tries this port is banned for 48 h from every port")
-            if _ask("    close it anyway? [y/N] > ", "n") != "y":
+            print("  warning: once CLOSED, anyone who tries this port is banned for 48 h from every port")
+            if _ask("  close it anyway? [y/N] > ", "n") != "y":
                 continue
         return choice
+
+
+def _trusted_short(trusted: list[TrustedEntry] | tuple[TrustedEntry, ...]) -> str:
+    names = [entry.name or entry.ip for entry in trusted]
+    if not names:
+        return "(none yet — use [t] on the main menu)"
+    return ", ".join(names[:3]) + (f", +{len(names) - 3}" if len(names) > 3 else "")
+
+
+def _manage_trusted(trusted: list[TrustedEntry]) -> list[TrustedEntry]:
+    """Whitelist submenu: add / delete / rename; [b] returns to the port table."""
+    while True:
+        print("\n── Trusted IPs (reach every port, never banned) ──")
+        if not trusted:
+            print("  (none)")
+        for index, entry in enumerate(trusted, start=1):
+            print(f"  {index}. {entry.ip:<18} {entry.name or '(no name)'}")
+        print("  [a] add   [d] delete number   [n] rename number   [b] back")
+        raw = input("  > ").strip().lower()
+        if raw in ("b", ""):
+            return trusted
+        if raw == "a":
+            line = input("  IP-or-CIDR [name] > ").strip()
+            if not line:
+                continue
+            ip, _, name = line.partition(" ")
+            try:
+                _ipv4_network(ip, "trusted")
+            except ConfigError as error:
+                print(f"  {error}")
+                continue
+            if any(entry.ip == ip for entry in trusted):
+                print(f"  {ip} is already in the list")
+                continue
+            trusted.append(TrustedEntry(ip=ip, name=name.strip()))
+            continue
+        if raw in ("d", "n"):
+            number = input("  number > ").strip()
+            if not number.isdigit() or not 1 <= int(number) <= len(trusted):
+                print("  no such number")
+                continue
+            index = int(number) - 1
+            if raw == "d":
+                removed = trusted.pop(index)
+                print(f"  removed {removed.ip}")
+                continue
+            new_name = input(f"  new name for {trusted[index].ip} > ").strip()
+            trusted[index] = TrustedEntry(ip=trusted[index].ip, name=new_name)
+            continue
+        print("  please type a, d, n or b")
 
 
 def findings(cfg: Config, lists: ProviderLists, runner: Runner) -> list[str]:
@@ -1268,120 +1404,255 @@ def render_config(cfg: Config) -> str:
 
 
 def cmd_configure(cfg: Config, runner: Runner) -> int:
+    """Port-table menu: pick a number or N, manage trusted IPs, save. No forced walk."""
     interactive = sys.stdin.isatty()
     lists = load_lists(cfg)
-    rules = {(rule.port, rule.proto): rule for rule in cfg.ports}
-    new_rules: dict[tuple[int, str], PortRule] = dict(rules)
+    original_rules = {(rule.port, rule.proto): rule for rule in cfg.ports}
+    new_rules: dict[tuple[int, str], PortRule] = dict(original_rules)
+    trusted = list(cfg.trusted)
     infos = gather_ports()
-    trusted_names = [entry.name or entry.ip for entry in cfg.trusted]
-    trusted_short = ", ".join(trusted_names[:3]) + (f", +{len(trusted_names) - 3}" if len(trusted_names) > 3 else "")
-    print("OUR IPs (trusted: reach every port, never banned):")
-    print("  " + " · ".join(f"{entry.ip} {entry.name}".strip() for entry in cfg.trusted))
-    ready = [f"{p.name} ({len(lists[p.name])} ranges)" for p in cfg.providers if lists.get(p.name)]
-    empty = [p.name for p in cfg.providers if not lists.get(p.name)]
-    print(f"CDN lists ready: {', '.join(ready) or 'none'}")
-    if empty:
-        print(f"CDN lists empty until keys/domains are added: {', '.join(empty)}")
-    print(f"Listening on 127.0.0.1 only: {sum(1 for i in infos if not i.outside)} ports (not reachable from outside)")
+    info_by_key = {(info.port, info.proto): info for info in infos if info.outside}
+    loopback_only = sum(1 for info in infos if not info.outside)
 
-    running = [i for i in infos if i.outside]
-    running_keys = {(i.port, i.proto) for i in running}
-    step1: list[tuple[tuple[int, str], PortInfo | None, PortRule | None]] = [
-        ((i.port, i.proto), i, rules.get((i.port, i.proto))) for i in running
-    ]
-    step2: list[tuple[tuple[int, str], PortInfo | None, PortRule | None]] = [
-        (key, None, rule) for key, rule in rules.items() if key not in running_keys
-    ]
-    for step, title, items in ((1, "services running now", step1), (2, "in firewall.yaml, but nothing running", step2)):
-        print(f"\n═══ STEP {step} of 3 — {title} ({len(items)} ports) ═══")
-        for index, (key, info, rule) in enumerate(items, start=1):
-            port, proto = key
-            if info:
-                advice = advise(info, rule, cfg, lists)
-                name = usage(info, rule)
-                processes = ", ".join(sorted(set(info.processes.values()))) or "?"
-                print(f"\n[{index}/{len(items)}] {port}/{proto}  {name}")
-                print(
-                    f"    program: {processes} · {info.unit or 'started by hand'}"
-                    f" · outside connections now: {len(info.peers)}" + (f" · {info.http}" if info.http else "")
-                )
-                if info.by_hand and info.command:
-                    print(f"    command: {info.command}")
-            elif rule:
-                advice = Advice(rule.open, rule.providers, "nothing listens now; keeping it listed means a visitor is not banned")
-                name = rule.name
-                print(f"\n[{index}/{len(items)}] {port}/{proto}  {name or '?'}  (nothing listens on it now)")
-            else:
-                continue
-            today = _describe(rule.open, rule.providers) if rule else "CLOSED (not in firewall.yaml)"
-            if rule and rule.clients:
-                today += f" (also allowed: {', '.join(rule.clients)})"
-            print(f"    today:       {today}")
-            print(f"    recommended: {_describe(advice.choice, advice.providers)} ({advice.reason})")
-            if info and advice.choice in ("trusted", "block") and info.addresses & {"0.0.0.0", "*", "[::]"}:
-                print("    tip: it listens on all addresses; binding it to 127.0.0.1 would be safer still")
-            if not interactive:
-                continue
+    def current_cfg() -> Config:
+        ordered = tuple(sorted(new_rules.values(), key=lambda r: (r.port != cfg.ssh_port, r.proto, r.port)))
+        return Config(cfg.ssh_port, tuple(trusted), ordered, cfg.providers, cfg.limits, cfg.bans)
 
+    def table_rows() -> list[tuple[tuple[int, str], PortInfo | None, PortRule | None, str, str, str]]:
+        rows: list[tuple[tuple[int, str], PortInfo | None, PortRule | None, str, str, str]] = []
+        for key in sorted(set(new_rules) | set(info_by_key), key=lambda item: (item[1], item[0])):
+            info, rule = info_by_key.get(key), new_rules.get(key)
+            name = usage(info, rule) if info else (rule.name if rule else "?")
             if rule:
-                default: Choice = rule.open
-                default_label = f"keep {_describe(rule.open, rule.providers)}"
+                permission = _describe(rule.open, rule.providers)
+                if rule.clients:
+                    permission += f" +{', '.join(rule.clients)}"
             else:
-                default = advice.choice
-                default_label = f"recommended: {_describe(advice.choice, advice.providers)}"
-            choice = _ask_choice(default, default_label, trusted_short, port == cfg.ssh_port, rule is not None)
-            providers: tuple[str, ...] = ()
-            if choice == "cdn":
-                suggested = rule.providers if rule and rule.providers else advice.providers
-                providers = _ask_providers(cfg, lists, port, suggested)
-                if not providers:
-                    print(f"    no provider chosen: keeping {default_label.removeprefix('keep ')}")
-                    choice = default
-                    providers = rule.providers if rule else advice.providers
-            if choice == "block":
-                new_rules.pop(key, None)
-            else:
-                new_rules[key] = PortRule(
-                    port=port,
-                    proto=_proto(proto),
-                    open=_access(choice),
-                    name=name,
-                    providers=providers if choice == "cdn" else (),
-                    clients=rule.clients if rule else (),
-                )
+                permission = "CLOSED — outsiders blocked"
+            status = "listening" if info else "no listener"
+            rows.append((key, info, rule, name, permission, status))
+        return rows
 
-    print("\n═══ STEP 3 of 3 — check and save ═══")
-    print("\nFindings:")
-    for line in findings(cfg, lists, runner) or ["none"]:
-        print(f"  - {line}")
+    def print_table() -> None:
+        ready = [f"{p.name} ({len(lists[p.name])} ranges)" for p in cfg.providers if lists.get(p.name)]
+        empty = [p.name for p in cfg.providers if not lists.get(p.name)]
+        print("\n═══ firewall configure ═══")
+        print(f"CDN lists ready: {', '.join(ready) or 'none'}")
+        if empty:
+            print(f"CDN lists empty: {', '.join(empty)}")
+        if loopback_only:
+            print(f"Listening on 127.0.0.1 only: {loopback_only} ports (not shown)")
+        print()
+        table: list[tuple[str, ...]] = []
+        for index, (key, _info, _rule, name, permission, status) in enumerate(table_rows(), start=1):
+            table.append((str(index), f"{key[0]}/{key[1]}", name, permission, status))
+        _print_table(("#", "Port", "Description", "Permission", "Status"), table)
+        print()
+        if trusted:
+            bits = [f"{e.ip} {e.name}".strip() if e.name else f"{e.ip} (no name)" for e in trusted]
+            print(f"Trusted IPs ({len(trusted)}): " + " · ".join(bits))
+        else:
+            print("Trusted IPs (0): (none — add with [t])")
+        print()
+        print("  number = edit that port     [N] new port")
+        print("  [t] trusted IPs (whitelist) [f] findings")
+        print("  [s] save firewall.yaml      [q] quit without save")
+
+    def edit_port(key: tuple[int, str], info: PortInfo | None, rule: PortRule | None, name: str) -> None:
+        port, proto = key
+        live = current_cfg()
+        if info:
+            advice = advise(info, rule, live, lists)
+            processes = ", ".join(sorted(set(info.processes.values()))) or "?"
+            print(f"\n── {port}/{proto}  {name} ──")
+            print(
+                f"  Program      {processes} · {info.unit or 'started by hand'}"
+                f" · outside now: {len(info.peers)}" + (f" · {info.http}" if info.http else "")
+            )
+            if info.by_hand and info.command:
+                print(f"  Command      {info.command}")
+        else:
+            advice = Advice(
+                rule.open if rule else "block",
+                rule.providers if rule else (),
+                "nothing listens now; keeping it listed means a visitor is not banned",
+            )
+            print(f"\n── {port}/{proto}  {name} ──")
+            print("  Program      (nothing listens on it now)")
+        today = _describe(rule.open, rule.providers) if rule else "CLOSED — outsiders blocked"
+        if rule and rule.clients:
+            today += f" (also allowed: {', '.join(rule.clients)})"
+        print(f"  Today        {today}")
+        print(f"  Advice       {_describe(advice.choice, advice.providers)} ({advice.reason})")
+        if info and advice.choice in ("trusted", "block") and info.addresses & {"0.0.0.0", "*", "[::]"}:
+            print("  Tip          bind to 127.0.0.1 if outside access is not needed")
+        if rule:
+            default: Choice = rule.open
+            default_label = f"keep {_describe(rule.open, rule.providers)}"
+        else:
+            default = advice.choice
+            default_label = f"recommended: {_describe(advice.choice, advice.providers)}"
+        choice = _ask_choice(
+            default, default_label, _trusted_short(trusted), port == cfg.ssh_port, rule is not None
+        )
+        providers: tuple[str, ...] = ()
+        if choice == "cdn":
+            suggested = rule.providers if rule and rule.providers else advice.providers
+            providers = _ask_providers(cfg, lists, port, suggested)
+            if not providers:
+                print(f"  no provider chosen: keeping {default_label.removeprefix('keep ')}")
+                choice = default
+                providers = rule.providers if rule else advice.providers
+        if choice == "block":
+            new_rules.pop(key, None)
+            return
+        clients = rule.clients if rule else ()
+        extra = input("  Extra IP/CIDR for this port only (Enter = keep/none) > ").strip()
+        if extra:
+            try:
+                _ipv4_network(extra, f"ports[{port}].clients")
+                clients = tuple(dict.fromkeys((*clients, extra)))
+            except ConfigError as error:
+                print(f"  {error} (clients unchanged)")
+        new_rules[key] = PortRule(
+            port=port,
+            proto=_proto(proto),
+            open=_access(choice),
+            name=name,
+            providers=providers if choice == "cdn" else (),
+            clients=clients,
+        )
+
+    def add_port() -> None:
+        raw_port = input("  port number > ").strip()
+        if not raw_port.isdigit() or not 1 <= int(raw_port) <= 65535:
+            print("  need a port from 1 to 65535")
+            return
+        port = int(raw_port)
+        raw_proto = input("  proto tcp/udp [tcp] > ").strip().lower() or "tcp"
+        if raw_proto not in ("tcp", "udp"):
+            print("  proto must be tcp or udp")
+            return
+        key = (port, raw_proto)
+        if key in new_rules:
+            print(f"  {port}/{raw_proto} is already in the list — pick its number to edit")
+            return
+        name = input("  description (optional) > ").strip() or (
+            usage(info_by_key[key], None) if key in info_by_key else f"port {port}"
+        )
+        info = info_by_key.get(key)
+        advice = advise(info, None, current_cfg(), lists) if info else Advice("trusted", (), "new port")
+        choice = _ask_choice(
+            advice.choice,
+            f"recommended: {_describe(advice.choice, advice.providers)}",
+            _trusted_short(trusted),
+            port == cfg.ssh_port,
+            False,
+        )
+        providers: tuple[str, ...] = ()
+        if choice == "cdn":
+            providers = _ask_providers(cfg, lists, port, advice.providers)
+            if not providers:
+                print("  no provider chosen: not added")
+                return
+        if choice == "block":
+            print("  CLOSED with nothing to remove: not added")
+            return
+        clients: tuple[str, ...] = ()
+        extra = input("  Extra IP/CIDR for this port only (Enter = none) > ").strip()
+        if extra:
+            try:
+                _ipv4_network(extra, f"ports[{port}].clients")
+                clients = (extra,)
+            except ConfigError as error:
+                print(f"  {error}")
+                return
+        new_rules[key] = PortRule(
+            port=port,
+            proto=_proto(raw_proto),
+            open=_access(choice),
+            name=name,
+            providers=providers,
+            clients=clients,
+        )
+
+    def change_lines() -> list[str]:
+        lines: list[str] = []
+        if tuple(trusted) != cfg.trusted:
+            before = ", ".join(e.ip for e in cfg.trusted) or "(none)"
+            after = ", ".join(e.ip for e in trusted) or "(none)"
+            lines.append(f"  trusted  {before} → {after}")
+        for key in sorted(set(original_rules) | set(new_rules)):
+            before, after = original_rules.get(key), new_rules.get(key)
+            if before == after:
+                continue
+            old = _describe(before.open, before.providers) if before else "CLOSED"
+            new = _describe(after.open, after.providers) if after else "CLOSED"
+            lines.append(f"  {key[0]}/{key[1]}  {old} → {new}")
+        return lines
+
+    def save() -> bool:
+        changes = change_lines()
+        if not changes:
+            print("No changes to write.")
+            return False
+        print("\nChanges to firewall.yaml:\n" + "\n".join(changes))
+        if not _ask("Write firewall.yaml? (old one kept as firewall.yaml.bak) [y/N] > ", "n").startswith("y"):
+            print("Nothing written.")
+            return False
+        updated = current_cfg()
+        parse_config(yaml.safe_load(render_config(updated)))
+        if CONFIG_PATH.exists():
+            shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_suffix(".yaml.bak"))
+        CONFIG_PATH.write_text(render_config(updated))
+        LOG.info("FW configure wrote file=%s changes=%d", CONFIG_PATH, len(changes))
+        print('Saved. Run "python3 firewall.py apply" to load it.')
+        return True
 
     if not interactive:
-        print("\n(No terminal: recommendations only, nothing written.)")
+        print_table()
+        print("\nFindings:")
+        for line in findings(current_cfg(), lists, runner) or ["none"]:
+            print(f"  - {line}")
+        print("\n(No terminal: table only, nothing written.)")
         return 0
-    changes: list[str] = []
-    for key in sorted(set(rules) | set(new_rules)):
-        before, after = rules.get(key), new_rules.get(key)
-        if before == after:
+
+    while True:
+        print_table()
+        raw = input("\n> ").strip()
+        low = raw.lower()
+        if low == "q":
+            if change_lines():
+                print("Quit. Unsaved changes discarded.")
+            else:
+                print("Quit.")
+            return 0
+        if low == "s":
+            if save():
+                return 0
             continue
-        old = _describe(before.open, before.providers) if before else "CLOSED"
-        new = _describe(after.open, after.providers) if after else "CLOSED"
-        changes.append(f"  {key[0]}/{key[1]}  {old} → {new}")
-    if not changes:
-        print("\nNo changes to firewall.yaml.")
-        return 0
-    print("\nChanges to firewall.yaml:\n" + "\n".join(changes))
-    if not _ask("Write firewall.yaml? (old one kept as firewall.yaml.bak) [y/N] > ", "n").startswith("y"):
-        print("Nothing written.")
-        return 0
-    ordered = tuple(sorted(new_rules.values(), key=lambda r: (r.port != cfg.ssh_port, r.proto, r.port)))
-    updated = Config(cfg.ssh_port, cfg.trusted, ordered, cfg.providers, cfg.limits, cfg.bans)
-    parse_config(yaml.safe_load(render_config(updated)))
-    if CONFIG_PATH.exists():
-        shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_suffix(".yaml.bak"))
-    CONFIG_PATH.write_text(render_config(updated))
-    LOG.info("FW configure wrote file=%s changes=%d", CONFIG_PATH, len(changes))
-    print('Done. Run "python3 firewall.py apply" to load it.')
-    return 0
+        if low == "t":
+            trusted = _manage_trusted(trusted)
+            continue
+        if low == "f":
+            print("\nFindings:")
+            for line in findings(current_cfg(), lists, runner) or ["none"]:
+                print(f"  - {line}")
+            input("\n  Enter to continue > ")
+            continue
+        if low == "n":
+            add_port()
+            continue
+        if raw.isdigit():
+            rows = table_rows()
+            index = int(raw)
+            if not 1 <= index <= len(rows):
+                print("  no such number")
+                continue
+            key, info, rule, name, _permission, _status = rows[index - 1]
+            edit_port(key, info, rule, name)
+            continue
+        print("  type a row number, or N, t, f, s, q")
 
 
 # --- install ------------------------------------------------------------------------------------
@@ -1404,31 +1675,18 @@ def cmd_install(runner: Runner) -> int:
         example = load_config(EXAMPLE_PATH)
         found = re.search(r"^port (\d+)$", host_run(["sshd", "-T"]).stdout, re.M)
         ssh_port = int(found.group(1)) if found else 22
-        print(f"\nNew {CONFIG_PATH.name}: SSH port {ssh_port} (from sshd -T), open to everyone; configure asks about the rest.")
-        print("OUR IPs (office, VPN) reach every port and are never banned. One per line, as `IP-or-CIDR name`;")
-        print("Enter on an empty line to finish.")
-        trusted: list[TrustedEntry] = []
-        while sys.stdin.isatty():
-            line = input("  trusted > ").strip()
-            if not line:
-                break
-            ip, _, name = line.partition(" ")
-            try:
-                _ipv4_network(ip, "trusted")
-            except ConfigError as error:
-                print(f"  {error}")
-                continue
-            trusted.append(TrustedEntry(ip=ip, name=name.strip()))
+        print(f"\nNew {CONFIG_PATH.name}: SSH port {ssh_port} (from sshd -T), open to everyone.")
+        print("Add office/VPN IPs with [t] in configure; set other ports from the table.")
         cfg = Config(
             ssh_port=ssh_port,
-            trusted=tuple(trusted),
+            trusted=(),
             ports=(PortRule(port=ssh_port, proto="tcp", open="public", name="SSH"),),
             providers=example.providers,
             limits=example.limits,
             bans=example.bans,
         )
         CONFIG_PATH.write_text(render_config(cfg))
-        LOG.info("FW install created file=%s ssh_port=%d trusted=%d", CONFIG_PATH, ssh_port, len(trusted))
+        LOG.info("FW install created file=%s ssh_port=%d trusted=0", CONFIG_PATH, ssh_port)
 
     if cmd_configure(load_config(CONFIG_PATH), runner) != 0:
         return 1
@@ -1447,7 +1705,7 @@ def cmd_install(runner: Runner) -> int:
     for name in units:
         shutil.copy(BASE_DIR / "systemd" / name, UNITS_DIR / name)
     host_run(["systemctl", "daemon-reload"])
-    host_run(["systemctl", "enable", "firewall.service"])
+    host_run(["systemctl", "enable", "--now", "firewall.service"])
     host_run(["systemctl", "enable", "--now", "firewall-sshban.timer", "firewall-update.timer"])
     print("\nServices:")
     for name in ("firewall.service", "firewall-sshban.timer", "firewall-update.timer"):
@@ -1467,7 +1725,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--netns", default="", help="run nft inside this network namespace (testing only)")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("configure", help="go through every open port and write firewall.yaml")
+    commands.add_parser("configure", help="port-table menu: edit ports and trusted IPs, write firewall.yaml")
     apply_parser = commands.add_parser("apply", help="load the rules; roll back after 60 s unless confirmed")
     apply_parser.add_argument("--boot", action="store_true", help="no confirmation (used by firewall.service)")
     commands.add_parser("disable", help="remove this firewall's rules")
