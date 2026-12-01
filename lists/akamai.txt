@@ -1,4 +1,4 @@
-# akamai: 6 ranges, updated 2026-12-01T03:41:59Z from url
+# akamai: 6 ranges, updated 2026-12-01T04:46:34Z from url
 2.16.0.0/13
 23.0.0.0/12
 23.32.0.0/11

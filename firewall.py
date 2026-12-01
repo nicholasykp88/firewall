@@ -1177,69 +1177,46 @@ def _wrap_cell(text: str, width: int) -> list[str]:
 
 
 def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
-    """Column table sized to the terminal; long cells wrap onto the next line, nothing is truncated.
+    """Boxed table across the full terminal width; nothing is truncated.
 
-    Description always wraps in full. Permission gets more of the flex width than Description (3:2).
+    Spare width is shared equally by Description and Permission (or goes to the last column if neither
+    exists). When the terminal is too narrow, the wider of the two shrinks first, so both wrap evenly.
     """
     if not rows:
         print("(none)")
         return
     term = max(shutil.get_terminal_size((100, 24)).columns, 60)
-    gap = 2
-    col_count = len(headers)
-    fixed = [0] * col_count
-    for i, header in enumerate(headers):
-        if header in ("#", "Port", "Status"):
-            fixed[i] = max(len(header), max(len(row[i]) for row in rows))
-    remain = max(term - sum(fixed) - gap * (col_count - 1), 24)
-    flex = [i for i in range(col_count) if not fixed[i]]
-    widths = list(fixed)
-    if flex:
-        weights = []
-        for i in flex:
-            if headers[i] == "Permission":
-                weights.append(3)
-            elif headers[i] == "Description":
-                weights.append(2)
-            else:
-                weights.append(1)
-        total_weight = sum(weights)
-        for i, weight in zip(flex, weights):
-            floor = 20 if headers[i] == "Permission" else 12
-            widths[i] = max(floor, len(headers[i]), remain * weight // total_weight)
-        used = sum(widths) + gap * (col_count - 1)
-        if used > term:
-            overflow = used - term
-            for i in flex:
-                if headers[i] == "Description" and widths[i] > 12:
-                    take = min(overflow, widths[i] - 12)
-                    widths[i] -= take
-                    overflow -= take
-            if overflow:
-                for i in flex:
-                    if headers[i] == "Permission" and widths[i] > 16:
-                        take = min(overflow, widths[i] - 16)
-                        widths[i] -= take
-                        overflow -= take
-        elif used < term:
-            prefer = next((i for i in flex if headers[i] == "Permission"), flex[0])
-            widths[prefer] += term - used
+    widths = [max(len(header), *(len(row[i]) for row in rows)) for i, header in enumerate(headers)]
+    # Each row is "│ " + cells joined by " │ " + " │".
+    overflow = sum(widths) + 3 * len(headers) + 1 - term
+    shrinkable = [headers.index(name) for name in ("Description", "Permission") if name in headers]
+    while overflow > 0 and shrinkable:
+        widest = max(shrinkable, key=lambda i: widths[i])
+        if widths[widest] <= 16:
+            break
+        widths[widest] -= 1
+        overflow -= 1
+    if overflow < 0:
+        takers = shrinkable or [len(headers) - 1]
+        spare = -overflow
+        for n, i in enumerate(takers):
+            widths[i] += spare // len(takers) + (1 if n < spare % len(takers) else 0)
 
-    sep = " " * gap
+    def border(left: str, middle: str, right: str) -> None:
+        print(left + middle.join("─" * (width + 2) for width in widths) + right)
 
-    def emit(cells: list[list[str]]) -> None:
-        height = max(len(parts) for parts in cells)
-        for line_no in range(height):
-            parts = []
-            for i, cell_lines in enumerate(cells):
-                piece = cell_lines[line_no] if line_no < len(cell_lines) else ""
-                parts.append(f"{piece:<{widths[i]}}")
-            print(sep.join(parts).rstrip())
+    def emit(cells: tuple[str, ...]) -> None:
+        wrapped = [_wrap_cell(cell, widths[i]) for i, cell in enumerate(cells)]
+        for line_no in range(max(len(lines) for lines in wrapped)):
+            pieces = [f"{lines[line_no] if line_no < len(lines) else '':<{widths[i]}}" for i, lines in enumerate(wrapped)]
+            print("│ " + " │ ".join(pieces) + " │")
 
-    emit([_wrap_cell(h, widths[i]) for i, h in enumerate(headers)])
-    print(sep.join("-" * w for w in widths))
+    border("┌", "┬", "┐")
+    emit(headers)
+    border("├", "┼", "┤")
     for row in rows:
-        emit([_wrap_cell(row[i], widths[i]) for i in range(col_count)])
+        emit(row)
+    border("└", "┴", "┘")
 
 
 def _ask_choice(default: Choice, default_label: str, trusted_short: str, is_ssh: bool, listed: bool) -> Choice:
@@ -1463,7 +1440,9 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             if rule:
                 permission = _describe(rule.open, rule.providers)
                 if rule.clients:
-                    permission += f" +{', '.join(rule.clients)}"
+                    if rule.open == "trusted":
+                        permission = "OUR IPs"
+                    permission += f" + {', '.join(rule.clients)} (this port only)"
             else:
                 permission = "CLOSED — outsiders blocked"
             status = "listening" if info else "no listener"
@@ -1471,30 +1450,31 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
         return rows
 
     def print_table() -> None:
-        ready = [f"{p.name} ({len(lists[p.name])} ranges)" for p in cfg.providers if lists.get(p.name)]
+        ready = [f"{p.name} ({len(lists[p.name])})" for p in cfg.providers if lists.get(p.name)]
         empty = [p.name for p in cfg.providers if not lists.get(p.name)]
-        print("\n═══ firewall configure ═══")
-        print(f"CDN lists ready: {', '.join(ready) or 'none'}")
+        inner = max(shutil.get_terminal_size((100, 24)).columns, 60) - 2
+        print("\n╔" + "═" * inner + "╗")
+        print("║" + f" FIREWALL CONFIGURE · {socket.gethostname()}".ljust(inner) + "║")
+        print("╚" + "═" * inner + "╝")
+        print(f" CDN lists ready : {' · '.join(ready) or 'none'}")
         if empty:
-            print(f"CDN lists empty: {', '.join(empty)}")
+            print(f" CDN lists empty : {' · '.join(empty)}")
         if loopback_only:
-            print(f"Listening on 127.0.0.1 only: {loopback_only} ports (not shown)")
+            print(f" Local-only      : {loopback_only} ports on 127.0.0.1 (not reachable from outside, not shown)")
         print()
         table: list[tuple[str, ...]] = []
         for index, (key, _info, _rule, name, permission, status) in enumerate(table_rows(), start=1):
             table.append((str(index), f"{key[0]}/{key[1]}", name, permission, status))
         _print_table(("#", "Port", "Description", "Permission", "Status"), table)
-        print()
         if trusted:
-            bits = [f"{e.ip} {e.name}".strip() if e.name else f"{e.ip} (no name)" for e in trusted]
-            print(f"Trusted IPs ({len(trusted)}): " + " · ".join(bits))
+            _print_table(
+                ("#", "Trusted IP", "Name"),
+                [(str(index), entry.ip, entry.name or "(no name)") for index, entry in enumerate(trusted, start=1)],
+            )
         else:
-            print("Trusted IPs (0): (none — add with [t])")
-        print()
-        print("  number = edit that port     [N] new port")
-        print("  [t] trusted IPs (whitelist) [f] findings")
-        print("  [s] save only               [a] save and apply")
-        print("  [q] quit without save")
+            print(" Trusted IPs: none — add with [t]")
+        print(" [number] edit port   [N] new port   [t] trusted IPs   [f] findings")
+        print(" [s] save only        [a] save and apply               [q] quit")
 
     def edit_port(key: tuple[int, str], info: PortInfo | None, rule: PortRule | None, name: str) -> None:
         port, proto = key
