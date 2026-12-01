@@ -575,15 +575,33 @@ class UnitState:
     name: str
     enabled: bool
     active: bool
+    package: str  # uninstalled after `yes`; "" for a hand-made unit and for nftables (this firewall needs it)
+
+
+def unit_package(unit_file: str) -> str:
+    """The package that installed a unit file (rpm on CentOS, dpkg on Ubuntu), or "" if none did."""
+    if not unit_file:
+        return ""
+    rpm = host_run(["rpm", "-qf", "--queryformat", "%{NAME}", unit_file])
+    if rpm.returncode == 0:
+        return rpm.stdout.strip()
+    # Ubuntu may record /lib/systemd/... while systemd reports /usr/lib/systemd/...; dpkg -S matches a substring.
+    tail = unit_file[unit_file.find("/systemd/"):] if "/systemd/" in unit_file else unit_file
+    dpkg = host_run(["dpkg", "-S", tail])
+    for line in dpkg.stdout.splitlines() if dpkg.returncode == 0 else []:
+        if not line.startswith("diversion"):
+            return line.split(": ", 1)[0].strip()
+    return ""
 
 
 def other_firewall_units() -> list[UnitState]:
-    """Firewall services other than this one; a `firewall.service` running this script is ours."""
+    """Firewall services other than this one, running or only installed; a `firewall.service` running this
+    script is ours."""
     found: list[UnitState] = []
     for unit in OTHER_FIREWALL_UNITS:
         result = host_run(
             ["systemctl", "show", f"{unit}.service", "-p", "LoadState", "-p", "UnitFileState",
-             "-p", "ActiveState", "-p", "ExecStart"]
+             "-p", "ActiveState", "-p", "ExecStart", "-p", "FragmentPath"]
         )
         props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         if props.get("LoadState") != "loaded":
@@ -592,8 +610,11 @@ def other_firewall_units() -> list[UnitState]:
             continue
         enabled = props.get("UnitFileState", "") in ("enabled", "enabled-runtime")
         active = props.get("ActiveState", "") in ("active", "activating", "reloading")
-        if enabled or active:
-            found.append(UnitState(name=f"{unit}.service", enabled=enabled, active=active))
+        package = unit_package(props.get("FragmentPath", ""))
+        if package == "nftables":
+            package = ""
+        if enabled or active or package:
+            found.append(UnitState(name=f"{unit}.service", enabled=enabled, active=active, package=package))
     return found
 
 
@@ -605,11 +626,26 @@ def legacy_iptables_rule_count() -> int:
 
 
 def remove_other_firewalls(runner: Runner) -> None:
-    """Stop and disable other firewall services, clear legacy iptables, then delete the tables they left."""
+    """Stop and disable other firewall services, uninstall their packages, clear legacy iptables, then delete
+    the tables they left (last: a package's remove script may still touch iptables)."""
     if not runner.netns:
-        for unit in other_firewall_units():
+        units = other_firewall_units()
+        for unit in units:
             host_run(["systemctl", "disable", "--now", "--no-block", unit.name])
             LOG.info("FW apply disabled-unit unit=%s", unit.name)
+        for package in sorted({unit.package for unit in units if unit.package}):
+            # One package, never its dependencies: `dnf remove iptables-nft` would also take nftables and podman.
+            if host_run(["rpm", "-q", package]).returncode == 0:
+                result = host_run(["rpm", "-e", package])
+            else:
+                result = host_run(["dpkg", "--purge", package])
+            if result.returncode == 0:
+                LOG.info("FW apply removed-package package=%s", package)
+                print(f"Uninstalled {package}.")
+            else:
+                reason = (result.stderr.strip() or result.stdout.strip()).replace("\n", " ")
+                LOG.warning("FW apply package-not-removed package=%s reason=%s", package, reason)
+                print(f"Could not uninstall {package} (it stays disabled): {reason}")
         if legacy_iptables_rule_count():
             for args in (["-F"], ["-X"], ["-t", "nat", "-F"], ["-t", "mangle", "-F"], ["-P", "INPUT", "ACCEPT"]):
                 host_run(["iptables-legacy", *args])
@@ -1319,7 +1355,8 @@ def findings(cfg: Config, lists: ProviderLists, runner: Runner) -> list[str]:
 
     for unit in other_firewall_units():
         state = " and ".join(word for word, on in (("enabled", unit.enabled), ("running", unit.active)) if on)
-        found.append(f"other firewall {unit.name} is {state}: apply will stop and disable it")
+        removal = f" and uninstall {unit.package}" if unit.package else ""
+        found.append(f"other firewall {unit.name} is {state or 'installed'}: apply will stop and disable it{removal}")
     for table in foreign_tables(runner):
         if table.container:
             found.append(f"nft table {table.family} {table.name} belongs to containers/VMs: apply leaves it alone")
@@ -1723,7 +1760,7 @@ def cmd_install(runner: Runner) -> int:
 
     Nothing is removed and no unit is installed unless the reader types `yes` at apply.
     """
-    others = [unit.name for unit in other_firewall_units()]
+    others = [f"{u.name} (uninstall {u.package})" if u.package else u.name for u in other_firewall_units()]
     others += [f"nft table {t.family} {t.name}" for t in foreign_tables(runner) if not t.container]
     if legacy_iptables_rule_count():
         others.append("iptables-legacy rules")

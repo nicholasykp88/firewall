@@ -21,7 +21,9 @@ What it does:
    sshd_config** (never guesses 22) open to everyone;
 5. asks whether to open configure (`[y/N]`, default N). Configure: port table, `[t]` trusted IPs,
    `[a] save and apply`. Apply asks for `yes` within 60 s;
-6. after `yes`: removes the other firewalls and turns on `firewall.service` (at boot),
+6. after `yes`: stops the other firewalls, **uninstalls their packages** (`rpm -e` / `dpkg --purge`, one
+   package each, never its dependencies; nftables is never removed; a package another one needs stays,
+   disabled), deletes their tables, and turns on `firewall.service` (at boot),
    `firewall-sshban.timer` (SSH ban, every minute) and `firewall-update.timer` (lists, daily 04:00).
 
 Running it again is safe: it keeps the server's `firewall.yaml`.
