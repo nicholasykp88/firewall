@@ -62,11 +62,12 @@ Choice = Literal["public", "trusted", "cdn", "block"]
 
 # Provider name -> the key group in config.yaml that signs its API calls (used by cidr_update.py).
 API_PROVIDERS: dict[str, str] = {
-    "alibaba_cdn": "alibaba",
-    "alibaba_esa": "alibaba",
     "byteplus": "byteplus",
     "cdnetworks": "cdnetworks",
 }
+# Providers removed from the code; servers installed earlier still name them in firewall.yaml, so parsing
+# skips them instead of refusing the whole file (which would stop ssh-ban, update and apply --boot).
+RETIRED_PROVIDERS = ("alibaba_cdn", "alibaba_esa")
 
 # Tables whose name or chains contain one of these belong to containers or VMs; deleting them breaks networking.
 CONTAINER_MARKERS = ("docker", "podman", "netavark", "cni", "kube", "libvirt")
@@ -113,7 +114,6 @@ class Provider:
     source: Source
     urls: tuple[str, ...] = ()
     domains: tuple[str, ...] = ()
-    site_id: str = ""
     endpoint: str = ""
 
 
@@ -214,7 +214,9 @@ def _parse_port(raw: object, where: str, provider_names: set[str]) -> PortRule:
     access = _str(data.get("open"), f"{where}.open")
     if access not in ("public", "trusted", "cdn"):
         raise ConfigError(f"{where}.open: must be public, trusted or cdn")
-    providers = _str_tuple(data.get("providers"), f"{where}.providers")
+    providers = tuple(
+        name for name in _str_tuple(data.get("providers"), f"{where}.providers") if name not in RETIRED_PROVIDERS
+    )
     if access == "cdn" and not providers:
         raise ConfigError(f"{where}: open: cdn needs a providers list")
     if access != "cdn" and providers:
@@ -253,7 +255,6 @@ def _parse_provider(name: str, raw: object) -> Provider:
         source="url" if source == "url" else "api" if source == "api" else "file",
         urls=urls,
         domains=_str_tuple(data.get("domains"), f"{where}.domains"),
-        site_id=_str(data.get("site_id"), f"{where}.site_id", ""),
         endpoint=_str(data.get("endpoint"), f"{where}.endpoint", ""),
     )
 
@@ -261,7 +262,9 @@ def _parse_provider(name: str, raw: object) -> Provider:
 def parse_config(raw: object) -> Config:
     data = _dict(raw, "firewall.yaml")
     providers_raw = _dict(data.get("providers") or {}, "providers")
-    providers = tuple(_parse_provider(name, item) for name, item in providers_raw.items())
+    providers = tuple(
+        _parse_provider(name, item) for name, item in providers_raw.items() if name not in RETIRED_PROVIDERS
+    )
     provider_names = {provider.name for provider in providers}
 
     trusted: list[TrustedEntry] = []
@@ -1396,10 +1399,8 @@ def render_config(cfg: Config) -> str:
         fields = [f"source: {p.source}"]
         if p.urls:
             fields.append(f"urls: [{', '.join(text(u) for u in p.urls)}]")
-        if p.name in ("alibaba_cdn", "byteplus"):
+        if p.name == "byteplus":
             fields.append(f"domains: [{', '.join(text(d) for d in p.domains)}]")
-        if p.name == "alibaba_esa":
-            fields.append(f"site_id: {text(p.site_id)}")
         if p.endpoint:
             fields.append(f"endpoint: {text(p.endpoint)}")
         out.append(f"  {p.name}: {{{', '.join(fields)}}}")
