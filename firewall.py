@@ -68,6 +68,8 @@ API_PROVIDERS: dict[str, str] = {
 # Providers removed from the code; servers installed earlier still name them in firewall.yaml, so parsing
 # skips them instead of refusing the whole file (which would stop ssh-ban, update and apply --boot).
 RETIRED_PROVIDERS = ("alibaba_cdn", "alibaba_esa")
+# A trusted address reaches every port and is never banned, so only private (LAN) ranges may be trusted.
+LAN_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 # Tables whose name or chains contain one of these belong to containers or VMs; deleting them breaks networking.
 CONTAINER_MARKERS = ("docker", "podman", "netavark", "cni", "kube", "libvirt")
@@ -140,6 +142,7 @@ class Config:
     providers: tuple[Provider, ...]
     limits: Limits
     bans: Bans
+    ignored_trusted: tuple[TrustedEntry, ...] = ()  # internet addresses in trusted: not loaded, dropped on save
 
 
 ProviderLists = dict[str, list[ipaddress.IPv4Network]]
@@ -195,6 +198,10 @@ def _ipv4_network(text: str, where: str) -> ipaddress.IPv4Network:
     if not isinstance(network, ipaddress.IPv4Network):
         raise ConfigError(f"{where}: {text!r} is IPv6; IPv6 is disabled on this host")
     return network
+
+
+def _is_lan(network: ipaddress.IPv4Network) -> bool:
+    return any(network.subnet_of(lan) for lan in LAN_NETWORKS)
 
 
 def _proto(text: str) -> Proto:
@@ -268,11 +275,15 @@ def parse_config(raw: object) -> Config:
     provider_names = {provider.name for provider in providers}
 
     trusted: list[TrustedEntry] = []
+    ignored_trusted: list[TrustedEntry] = []
     for index, item in enumerate(_list(data.get("trusted"), "trusted")):
         entry = _dict(item, f"trusted[{index}]")
         ip = _str(entry.get("ip"), f"trusted[{index}].ip")
-        _ipv4_network(ip, f"trusted[{index}].ip")
-        trusted.append(TrustedEntry(ip=ip, name=_str(entry.get("name"), f"trusted[{index}].name", "")))
+        parsed = TrustedEntry(ip=ip, name=_str(entry.get("name"), f"trusted[{index}].name", ""))
+        if _is_lan(_ipv4_network(ip, f"trusted[{index}].ip")):
+            trusted.append(parsed)
+        else:
+            ignored_trusted.append(parsed)
 
     ports = tuple(
         _parse_port(item, f"ports[{index}]", provider_names)
@@ -308,6 +319,7 @@ def parse_config(raw: object) -> Config:
             ssh_within_minutes=_int(ssh_raw.get("within_minutes"), "ban.ssh.within_minutes", 1, 10080),
             ssh_hours=_int(ssh_raw.get("hours"), "ban.ssh.hours", 1, 8760),
         ),
+        ignored_trusted=tuple(ignored_trusted),
     )
 
 
@@ -698,6 +710,12 @@ def apply_problems(cfg: Config, lists: ProviderLists) -> list[str]:
 
 
 def cmd_apply(cfg: Config, runner: Runner, boot: bool) -> int:
+    for entry in cfg.ignored_trusted:
+        LOG.warning(
+            "FW apply trusted-ignored ip=%s name=%s reason=internet address; add it to the clients of the ports it needs",
+            entry.ip,
+            entry.name,
+        )
     lists = load_lists(cfg)
     problems = apply_problems(cfg, lists)
     if problems:
@@ -1263,7 +1281,7 @@ def _trusted_short(trusted: list[TrustedEntry] | tuple[TrustedEntry, ...]) -> st
 def _manage_trusted(trusted: list[TrustedEntry]) -> list[TrustedEntry]:
     """Whitelist submenu: add / delete / rename; [b] returns to the port table."""
     while True:
-        print("\n── Trusted IPs (reach every port, never banned) ──")
+        print("\n── Trusted LAN ranges: 10.x, 172.16-31.x, 192.168.x only (reach every port, never banned) ──")
         if not trusted:
             print("  (none)")
         for index, entry in enumerate(trusted, start=1):
@@ -1278,9 +1296,12 @@ def _manage_trusted(trusted: list[TrustedEntry]) -> list[TrustedEntry]:
                 continue
             ip, _, name = line.partition(" ")
             try:
-                _ipv4_network(ip, "trusted")
+                network = _ipv4_network(ip, "trusted")
             except ConfigError as error:
                 print(f"  {error}")
+                continue
+            if not _is_lan(network):
+                print(f"  {ip} is an internet address: trusted is for LAN ranges only — add it to the ports it needs")
                 continue
             if any(entry.ip == ip for entry in trusted):
                 print(f"  {ip} is already in the list")
@@ -1374,7 +1395,8 @@ def render_config(cfg: Config) -> str:
         "",
         f"ssh_port: {cfg.ssh_port}",
         "",
-        "# Trusted addresses reach every port and are never banned.",
+        "# Trusted LAN ranges reach every port and are never banned. Only 10.x, 172.16-31.x and 192.168.x are",
+        "# loaded; an internet address here is ignored — put it in the clients of the ports it needs.",
         "trusted:",
     ]
     out += [f"  - {{ip: {text(e.ip)}, name: {text(e.name)}}}" for e in cfg.trusted] or ["  []"]
@@ -1469,12 +1491,17 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
         _print_table(("#", "Port", "Description", "Permission", "Status"), table)
         if trusted:
             _print_table(
-                ("#", "Trusted IP", "Name"),
+                ("#", "Trusted LAN range", "Name"),
                 [(str(index), entry.ip, entry.name or "(no name)") for index, entry in enumerate(trusted, start=1)],
             )
         else:
-            print(" Trusted IPs: none — add with [t]")
-        print(" [number] edit port   [N] new port   [t] trusted IPs   [f] findings")
+            print(" Trusted LAN ranges: none — add with [t]")
+        for entry in cfg.ignored_trusted:
+            print(
+                f" IGNORED trusted {entry.ip} {entry.name}: internet address, reaches only public ports"
+                " — add it to the ports it needs; save removes it from trusted"
+            )
+        print(" [number] edit port   [N] new port   [t] trusted LAN   [f] findings")
         print(" [s] save only        [a] save and apply               [q] quit")
 
     def edit_port(key: tuple[int, str], info: PortInfo | None, rule: PortRule | None, name: str) -> None:
@@ -1733,7 +1760,7 @@ def ensure_ssh_public(cfg: Config, ssh_port: int) -> Config:
     if not seen:
         ports.insert(0, PortRule(port=ssh_port, proto="tcp", open="public", name="SSH"))
     ordered = tuple(sorted(ports, key=lambda r: (r.port != ssh_port, r.proto, r.port)))
-    return Config(ssh_port, cfg.trusted, ordered, cfg.providers, cfg.limits, cfg.bans)
+    return Config(ssh_port, cfg.trusted, ordered, cfg.providers, cfg.limits, cfg.bans, cfg.ignored_trusted)
 
 
 def cmd_install(runner: Runner) -> int:

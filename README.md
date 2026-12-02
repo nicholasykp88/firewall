@@ -19,7 +19,8 @@ What it does:
    fail2ban, shorewall, other nft tables (Docker / Podman / libvirt tables are kept);
 4. first time only: writes `firewall.yaml` with this server's **real SSH port from `sshd -T` /
    sshd_config** (never guesses 22) open to everyone;
-5. asks whether to open configure (`[y/N]`, default N). Configure: port table, `[t]` trusted IPs,
+5. asks whether to open configure (`[y/N]`, default N). Configure: port table, `[t]` trusted LAN ranges (10.x, 172.16-31.x, 192.168.x only; an internet
+   address goes on the ports it needs),
    `[a] save and apply`. Apply asks for `yes` within 60 s;
 6. after `yes`: stops the other firewalls, **uninstalls their packages** (`rpm -e` / `dpkg --purge`, one
    package each, never its dependencies; nftables is never removed; a package another one needs stays,

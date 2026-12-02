@@ -3,7 +3,8 @@
 
 ssh_port: 22
 
-# Trusted addresses reach every port and are never banned.
+# Trusted LAN ranges reach every port and are never banned. Only 10.x, 172.16-31.x and 192.168.x are
+# loaded; an internet address here is ignored — put it in the clients of the ports it needs.
 trusted:
   []
 
