@@ -63,11 +63,10 @@ Choice = Literal["public", "trusted", "cdn", "block"]
 # Provider name -> the key group in config.yaml that signs its API calls (used by cidr_update.py).
 API_PROVIDERS: dict[str, str] = {
     "byteplus": "byteplus",
-    "cdnetworks": "cdnetworks",
 }
 # Providers removed from the code; servers installed earlier still name them in firewall.yaml, so parsing
 # skips them instead of refusing the whole file (which would stop ssh-ban, update and apply --boot).
-RETIRED_PROVIDERS = ("alibaba_cdn", "alibaba_esa")
+RETIRED_PROVIDERS = ("alibaba_cdn", "alibaba_esa", "cdnetworks")
 # A trusted address reaches every port and is never banned, so only private (LAN) ranges may be trusted.
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
@@ -1415,6 +1414,7 @@ def render_config(cfg: Config) -> str:
         "# Where cidr_update.py (release server only) gets each provider's IPs. source: url (public list) |",
         "# api (keys in config.yaml) | file (lists/<name>.txt written by hand, one CIDR per line).",
         "# Firewalls take lists/ from git with: python3 firewall.py update",
+        "# wangsu = Wangsu / CDNetworks (one network; its list is written by hand).",
         "providers:",
     ]
     for p in cfg.providers:
