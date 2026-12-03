@@ -16,12 +16,12 @@ ports:
 # Where cidr_update.py (release server only) gets each provider's IPs. source: url (public list) |
 # api (keys in config.yaml) | file (lists/<name>.txt written by hand, one CIDR per line).
 # Firewalls take lists/ from git with: python3 firewall.py update
-# wangsu = Wangsu / CDNetworks (one network; its list is written by hand).
+# wangsu = Wangsu / CDNetworks (one network; URL in config.yaml keys.wangsu.url).
 providers:
   cloudflare: {source: url, urls: ["https://www.cloudflare.com/ips-v4"]}
   akamai: {source: url, urls: ["https://techdocs.akamai.com/property-manager/pdfs/akamai_ipv4_CIDRs.txt"]}
   byteplus: {source: api, domains: []}
-  wangsu: {source: file}
+  wangsu: {source: url}
 
 # Per source IP on public ports; trusted and provider IPs are exempt. Over the limit is dropped, not banned.
 limits: {new_per_second: 50, burst: 100, open_per_ip: 200}

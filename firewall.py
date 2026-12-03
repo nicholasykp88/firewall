@@ -254,8 +254,7 @@ def _parse_provider(name: str, raw: object) -> Provider:
     if source == "api" and name not in API_PROVIDERS:
         raise ConfigError(f"{where}: source api is only known for {', '.join(sorted(API_PROVIDERS))}")
     urls = _str_tuple(data.get("urls"), f"{where}.urls")
-    if source == "url" and not urls:
-        raise ConfigError(f"{where}: source url needs urls")
+    # Empty urls are allowed: cidr_update may take the URL from config.yaml (wangsu whitelist).
     return Provider(
         name=name,
         source="url" if source == "url" else "api" if source == "api" else "file",
@@ -1414,7 +1413,7 @@ def render_config(cfg: Config) -> str:
         "# Where cidr_update.py (release server only) gets each provider's IPs. source: url (public list) |",
         "# api (keys in config.yaml) | file (lists/<name>.txt written by hand, one CIDR per line).",
         "# Firewalls take lists/ from git with: python3 firewall.py update",
-        "# wangsu = Wangsu / CDNetworks (one network; its list is written by hand).",
+        "# wangsu = Wangsu / CDNetworks (one network; URL in config.yaml keys.wangsu.url).",
         "providers:",
     ]
     for p in cfg.providers:
