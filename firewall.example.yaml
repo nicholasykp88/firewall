@@ -20,6 +20,7 @@ ports:
 providers:
   cloudflare: {source: url, urls: ["https://www.cloudflare.com/ips-v4"]}
   akamai: {source: url, urls: ["https://techdocs.akamai.com/property-manager/pdfs/akamai_ipv4_CIDRs.txt"]}
+  aliyun: {source: api, domains: []}
   byteplus: {source: api, domains: []}
   wangsu: {source: url}
 

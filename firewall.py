@@ -62,6 +62,7 @@ Choice = Literal["public", "trusted", "cdn", "block"]
 
 # Provider name -> the key group in config.yaml that signs its API calls (used by cidr_update.py).
 API_PROVIDERS: dict[str, str] = {
+    "aliyun": "aliyun",
     "byteplus": "byteplus",
 }
 # Providers removed from the code; servers installed earlier still name them in firewall.yaml, so parsing
@@ -1420,7 +1421,7 @@ def render_config(cfg: Config) -> str:
         fields = [f"source: {p.source}"]
         if p.urls:
             fields.append(f"urls: [{', '.join(text(u) for u in p.urls)}]")
-        if p.name == "byteplus":
+        if p.source == "api":
             fields.append(f"domains: [{', '.join(text(d) for d in p.domains)}]")
         if p.endpoint:
             fields.append(f"endpoint: {text(p.endpoint)}")
