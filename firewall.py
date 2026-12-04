@@ -1246,7 +1246,7 @@ def _ask_choice(default: Choice, default_label: str, trusted_short: str, is_ssh:
     print("  Who may connect to this port?")
     print(f"    [Enter]  {default_label}")
     print("    [p]      EVERYONE        anyone on the internet")
-    print(f"    [t]      OUR IPs ONLY    {trusted_short}")
+    print(f"    [t]      {trusted_short}")
     print("    [c]      VIA CDN ONLY    only through a CDN, plus our IPs")
     print("    [b]      CLOSED          nobody from outside")
     print("────────────────────────────────────────────────────────")
@@ -1271,10 +1271,10 @@ def _ask_choice(default: Choice, default_label: str, trusted_short: str, is_ssh:
 
 
 def _trusted_short(trusted: list[TrustedEntry] | tuple[TrustedEntry, ...]) -> str:
-    names = [entry.name or entry.ip for entry in trusted]
-    if not names:
+    ips = [entry.ip for entry in trusted]
+    if not ips:
         return "(none yet — use [t] on the main menu)"
-    return ", ".join(names[:3]) + (f", +{len(names) - 3}" if len(names) > 3 else "")
+    return ", ".join(ips[:3]) + (f", +{len(ips) - 3}" if len(ips) > 3 else "")
 
 
 def _manage_trusted(trusted: list[TrustedEntry]) -> list[TrustedEntry]:
@@ -1465,7 +1465,11 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
                 if rule.clients:
                     if rule.open == "trusted":
                         permission = "OUR IPs"
-                    permission += f" + {', '.join(rule.clients)} (this port only)"
+                    tagged = [
+                        f"{'LAN' if _is_lan(ipaddress.IPv4Network(client, strict=False)) else 'PUBLIC'} {client}"
+                        for client in rule.clients
+                    ]
+                    permission += f" + {', '.join(tagged)}"
             else:
                 permission = "CLOSED — outsiders blocked"
             status = "listening" if info else "no listener"
@@ -1553,13 +1557,13 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
             new_rules.pop(key, None)
             return
         clients = rule.clients if rule else ()
-        extra = input("  Extra IP/CIDR for this port only (Enter = keep/none) > ").strip()
-        if extra:
-            try:
-                _ipv4_network(extra, f"ports[{port}].clients")
-                clients = tuple(dict.fromkeys((*clients, extra)))
-            except ConfigError as error:
-                print(f"  {error} (clients unchanged)")
+        extra = input("  Extra IP/CIDR for this port only, several separated by spaces (Enter = keep/none) > ").split()
+        try:
+            for ip in extra:
+                _ipv4_network(ip, f"ports[{port}].clients")
+            clients = tuple(dict.fromkeys((*clients, *extra)))
+        except ConfigError as error:
+            print(f"  {error} (clients unchanged)")
         new_rules[key] = PortRule(
             port=port,
             proto=_proto(proto),
@@ -1604,15 +1608,14 @@ def cmd_configure(cfg: Config, runner: Runner) -> int:
         if choice == "block":
             print("  CLOSED with nothing to remove: not added")
             return
-        clients: tuple[str, ...] = ()
-        extra = input("  Extra IP/CIDR for this port only (Enter = none) > ").strip()
-        if extra:
-            try:
-                _ipv4_network(extra, f"ports[{port}].clients")
-                clients = (extra,)
-            except ConfigError as error:
-                print(f"  {error}")
-                return
+        extra = input("  Extra IP/CIDR for this port only, several separated by spaces (Enter = none) > ").split()
+        try:
+            for ip in extra:
+                _ipv4_network(ip, f"ports[{port}].clients")
+        except ConfigError as error:
+            print(f"  {error} (not added)")
+            return
+        clients = tuple(dict.fromkeys(extra))
         new_rules[key] = PortRule(
             port=port,
             proto=_proto(raw_proto),
